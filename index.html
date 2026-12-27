@@ -1,0 +1,174 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{margin:0}</style>
+<title>FLAC deck</title>
+<meta name="claude:search" content="A music player for FLAC files stored on your own device. Add files or a folder, then play, seek, shuffle and repeat. Shows cover art, tags, sample rate and bit depth. Files are never uploaded.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* layout: now-playing panel on top, track list below, single column */
+:root{--bg:#eef1f3;--panel:#fff;--fg:#17222b;--mute:#586a78;--line:#d3dce2;--accent:#0b6e75;--on:#fff}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#10171c;--panel:#18232b;--fg:#e6eef2;--mute:#93a7b4;--line:#2a3a45;--accent:#5cc8c4;--on:#08191a;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#10171c;--panel:#18232b;--fg:#e6eef2;--mute:#93a7b4;--line:#2a3a45;--accent:#5cc8c4;--on:#08191a;color-scheme:dark}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--fg);font:15px/1.45 Inter,system-ui,sans-serif}
+main{max-width:640px;margin:auto;padding-block:24px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+h1,h2{font-family:"Space Grotesk",system-ui,sans-serif;margin:0;text-wrap:balance}
+h1{font-size:22px}h2{font-size:18px;overflow-wrap:anywhere}
+p{margin:0;color:var(--mute)}
+.deck{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-block:16px}
+.now{display:flex;gap:14px;align-items:center}.now>div{min-width:0}
+#art{width:88px;height:88px;border-radius:6px;background:var(--line);object-fit:cover;flex:none}
+#spec{font:12px ui-monospace,monospace;color:var(--accent)}
+input[type=range]{width:100%;accent-color:var(--accent)}
+.times,.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.times{justify-content:space-between;font-size:12px;color:var(--mute);font-variant-numeric:tabular-nums}
+.row{justify-content:center;margin-top:8px}
+button,.pick{font:inherit;background:none;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer}
+#play,.pick{background:var(--accent);color:var(--on);border-color:var(--accent)}
+button[aria-pressed=true]{color:var(--accent);border-color:var(--accent)}
+:focus-visible,.pick:focus-within{outline:2px solid var(--accent);outline-offset:2px}
+.pick input{position:absolute;opacity:0;width:1px;height:1px}
+ol{list-style:none;margin:12px 0 0;padding:0}
+li button{width:100%;display:flex;gap:12px;text-align:left;border:0;border-bottom:1px solid var(--line);border-radius:0;padding:10px 4px}
+li span:first-child{flex:1;min-width:0;overflow-wrap:anywhere}
+li button[aria-current=true]{color:var(--accent);font-weight:600}
+#drop{border:2px dashed var(--line);border-radius:12px;padding:20px;text-align:center}
+#drop.over{border-color:var(--accent)}
+#msg{margin-top:8px}
+</style>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Space+Grotesk:wght@600&display=swap">
+<main>
+<h1>FLAC deck</h1>
+<p>Your files play on this device and are never uploaded.</p>
+<section class="deck">
+  <div class="now">
+    <img id="art" alt="" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==">
+    <div><h2 id="title">Nothing playing</h2><p id="by">Add FLAC files to start.</p><div id="spec"></div></div>
+  </div>
+  <input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek">
+  <div class="times"><span id="cur">0:00</span><span id="dur">0:00</span></div>
+  <div class="row">
+    <button id="shuffle" aria-pressed="false">Shuffle</button>
+    <button id="prev">Previous</button>
+    <button id="play">Play</button>
+    <button id="next">Next</button>
+    <button id="repeat" aria-pressed="false">Repeat</button>
+  </div>
+  <div class="row"><label for="vol">Volume</label><input id="vol" type="range" min="0" max="1" step="0.01" value="1" style="width:160px"></div>
+</section>
+<div id="drop">
+  <div class="row">
+    <label class="pick">Add files<input id="files" type="file" accept=".flac,audio/flac" multiple></label>
+    <label class="pick">Add folder<input id="folder" type="file" webkitdirectory multiple></label>
+  </div>
+  <p id="msg" role="status">Or drag FLAC files here.</p>
+</div>
+<ol id="list"></ol>
+</main>
+<audio id="audio"></audio>
+<script>
+const $=id=>document.getElementById(id),audio=$('audio'),blank=$('art').src;
+let tracks=[],cur=-1,shuffle=false,repeat=false,url=null,artUrl=null,history=[];
+const fmt=s=>isFinite(s)?Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0'):'0:00';
+
+async function meta(file){
+  const out={tags:{}};
+  const read=async(a,n)=>new Uint8Array(await file.slice(a,a+n).arrayBuffer());
+  let pos=0,h=await read(0,10);
+  if(h[0]==73&&h[1]==68&&h[2]==51)pos=10+(h[6]<<21|h[7]<<14|h[8]<<7|h[9]);
+  if(new TextDecoder().decode(await read(pos,4))!=='fLaC')return out;
+  pos+=4;
+  for(let i=0;i<64;i++){
+    const b=await read(pos,4);if(b.length<4)break;
+    const type=b[0]&127,len=b[1]<<16|b[2]<<8|b[3];pos+=4;
+    if(type===0){const d=await read(pos,len);out.rate=d[10]<<12|d[11]<<4|d[12]>>4;out.bits=((d[12]&1)<<4|d[13]>>4)+1;}
+    if(type===4){
+      const d=await read(pos,len),v=new DataView(d.buffer),td=new TextDecoder();
+      let p=4+v.getUint32(0,true),n=v.getUint32(p,true);p+=4;
+      while(n-->0&&p+4<=d.length){const l=v.getUint32(p,true);p+=4;const s=td.decode(d.subarray(p,p+l));p+=l;const e=s.indexOf('=');if(e>0)out.tags[s.slice(0,e).toLowerCase()]=s.slice(e+1);}
+    }
+    if(type===6&&!out.pic){
+      const d=await read(pos,len),v=new DataView(d.buffer),td=new TextDecoder();
+      let p=4,l=v.getUint32(p);const mime=td.decode(d.subarray(p+4,p+4+l));p+=4+l;
+      p+=4+v.getUint32(p)+16;l=v.getUint32(p);
+      if(mime!=='-->')out.pic=new Blob([d.subarray(p+4,p+4+l)],{type:mime});
+    }
+    pos+=len;if(b[0]&128)break;
+  }
+  return out;
+}
+
+async function add(files){
+  const flacs=[...files].filter(f=>/\.flac$/i.test(f.name));
+  if(!flacs.length){$('msg').textContent='No .flac files found there.';return;}
+  $('msg').textContent='Reading tags…';
+  flacs.sort((a,b)=>(a.webkitRelativePath||a.name).localeCompare(b.webkitRelativePath||b.name,undefined,{numeric:true}));
+  for(const file of flacs){
+    let m={tags:{}};try{m=await meta(file)}catch(e){}
+    tracks.push({file,...m,title:m.tags.title||file.name.replace(/\.flac$/i,''),by:[m.tags.artist,m.tags.album].filter(Boolean).join(', ')});
+  }
+  $('msg').textContent=tracks.length+(tracks.length==1?' track':' tracks')+' loaded.';
+  render();if(cur<0)load(0,false);
+}
+
+function render(){
+  $('list').replaceChildren(...tracks.map((t,i)=>{
+    const li=document.createElement('li'),b=document.createElement('button'),a=document.createElement('span'),s=document.createElement('span');
+    a.textContent=t.title;s.textContent=t.tags.artist||'';b.append(a,s);
+    b.setAttribute('aria-current',i===cur);b.onclick=()=>load(i,true);li.append(b);return li;
+  }));
+}
+
+function load(i,go){
+  const t=tracks[i];if(!t)return;cur=i;
+  if(url)URL.revokeObjectURL(url);if(artUrl)URL.revokeObjectURL(artUrl);
+  url=URL.createObjectURL(t.file.slice(0,t.file.size,'audio/flac'));artUrl=t.pic?URL.createObjectURL(t.pic):null;
+  audio.src=url;$('art').src=artUrl||blank;
+  $('title').textContent=t.title;$('by').textContent=t.by;
+  $('spec').textContent=t.rate?`FLAC ${t.bits}-bit / ${t.rate/1000} kHz`:'FLAC';
+  if('mediaSession' in navigator)navigator.mediaSession.metadata=new MediaMetadata({title:t.title,artist:t.tags.artist||'',album:t.tags.album||''});
+  render();if(go)start();
+}
+const fail=e=>{
+  if(e&&e.name==='AbortError')return;
+  const c=audio.error?audio.error.code:0;
+  $('msg').textContent='Could not play that file. Details: '+(e&&e.name||'media error')+', code '+c+', FLAC support: '+(audio.canPlayType('audio/flac')||'no')+'.';
+};
+const start=()=>audio.play().catch(fail);
+function toggle(){if(cur<0)return;audio.paused?start():audio.pause()}
+function next(auto){
+  if(!tracks.length)return;
+  let i=cur+1;
+  if(shuffle&&tracks.length>1){history.push(cur);do{i=Math.floor(Math.random()*tracks.length)}while(i===cur)}
+  else if(i>=tracks.length){if(auto&&!repeat)return;i=0}
+  load(i,true);
+}
+function prev(){
+  if(audio.currentTime>3){audio.currentTime=0;return}
+  load(shuffle&&history.length?history.pop():(cur-1+tracks.length)%tracks.length,true);
+}
+$('play').onclick=toggle;$('next').onclick=()=>next(false);$('prev').onclick=prev;
+$('shuffle').onclick=e=>e.target.setAttribute('aria-pressed',shuffle=!shuffle);
+$('repeat').onclick=e=>e.target.setAttribute('aria-pressed',repeat=!repeat);
+$('vol').oninput=e=>audio.volume=e.target.value;
+$('seek').oninput=e=>{if(audio.duration)audio.currentTime=e.target.value/1000*audio.duration};
+audio.onplay=()=>$('play').textContent='Pause';
+audio.onpause=()=>$('play').textContent='Play';
+audio.onended=()=>next(true);
+audio.onerror=()=>fail();
+audio.ontimeupdate=audio.onloadedmetadata=()=>{
+  $('cur').textContent=fmt(audio.currentTime);$('dur').textContent=fmt(audio.duration);
+  $('seek').value=audio.duration?audio.currentTime/audio.duration*1000:0;
+};
+for(const id of ['files','folder'])$(id).onchange=e=>{add(e.target.files);};
+const drop=$('drop');
+addEventListener('dragover',e=>{e.preventDefault();drop.classList.add('over')});
+addEventListener('dragleave',()=>drop.classList.remove('over'));
+addEventListener('drop',e=>{e.preventDefault();drop.classList.remove('over');add(e.dataTransfer.files)});
+addEventListener('keydown',e=>{if(e.code==='Space'&&!/INPUT|BUTTON/.test(e.target.tagName)){e.preventDefault();toggle()}});
+if('mediaSession' in navigator){
+  const set=(a,f)=>navigator.mediaSession.setActionHandler(a,f);
+  set('play',start);set('pause',()=>audio.pause());set('nexttrack',()=>next(false));set('previoustrack',prev);
+}
+</script>
